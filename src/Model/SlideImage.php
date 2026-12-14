@@ -459,11 +459,27 @@ class SlideImage extends DataObject
         return sprintf('--ar-desktop: %d / %d; --ar-mobile: %d / %d;', $dw, $dh, $mw, $mh);
     }
 
+    /**
+     * Extra widths for the desktop srcset (the configured desktop width is always added).
+     * Phones get the mobile image; these cover tablets, laptops and 1x/2x desktop screens.
+     */
+    private static array $desktop_srcset_widths = [768, 1280];
+
+    /** Extra widths for the mobile srcset (the configured mobile width is always added). */
+    private static array $mobile_srcset_widths = [480];
+
+    /**
+     * Serve PNG uploads as JPEG. Slides are full-bleed photos, where PNG is typically
+     * 5-10x larger (a 1.5 MB PNG banner is ~170 KB as JPEG). GD writes JPEG everywhere;
+     * WebP is not used because the production server's GD can't encode it.
+     */
+    private static bool $png_as_jpg = true;
+
     public function getDesktopImageURL(): string
     {
         if (!$this->Image()->exists()) return '';
         [$w, $h] = $this->resolveDesktopDimensions();
-        return $this->Image()->FocusFill($w, $h)->getURL();
+        return $this->webVariant($this->Image(), $w, $h)?->getURL() ?? '';
     }
 
     public function getMobileImageURL(): string
@@ -471,7 +487,57 @@ class SlideImage extends DataObject
         $img = $this->MobileImage()->exists() ? $this->MobileImage() : $this->Image();
         if (!$img->exists()) return '';
         [$w, $h] = $this->resolveMobileDimensions();
-        return $img->FocusFill($w, $h)->getURL();
+        return $this->webVariant($img, $w, $h)?->getURL() ?? '';
+    }
+
+    /** "url 768w, url 1280w, url 1920w" for the desktop image at the slider's aspect ratio. */
+    public function getDesktopSrcset(): string
+    {
+        if (!$this->Image()->exists()) return '';
+        [$w, $h] = $this->resolveDesktopDimensions();
+        return $this->srcset($this->Image(), $w, $h, static::config()->get('desktop_srcset_widths'));
+    }
+
+    public function getMobileSrcset(): string
+    {
+        $img = $this->MobileImage()->exists() ? $this->MobileImage() : $this->Image();
+        if (!$img->exists()) return '';
+        [$w, $h] = $this->resolveMobileDimensions();
+        return $this->srcset($img, $w, $h, static::config()->get('mobile_srcset_widths'));
+    }
+
+    /** Desktop/mobile sizes for the width/height attributes, so the browser reserves the right box. */
+    public function getDesktopWidth(): int { return $this->resolveDesktopDimensions()[0]; }
+    public function getDesktopHeight(): int { return $this->resolveDesktopDimensions()[1]; }
+    public function getMobileWidth(): int { return $this->resolveMobileDimensions()[0]; }
+    public function getMobileHeight(): int { return $this->resolveMobileDimensions()[1]; }
+
+    private function srcset(Image $img, int $w, int $h, array $widths): string
+    {
+        $widths = array_unique(array_merge(array_filter($widths, fn ($x) => $x < $w), [$w]));
+        sort($widths);
+        $parts = [];
+        foreach ($widths as $vw) {
+            $variant = $this->webVariant($img, $vw, (int) round($vw * $h / $w));
+            if ($variant) {
+                $parts[] = $variant->getURL() . ' ' . $vw . 'w';
+            }
+        }
+        return implode(', ', $parts);
+    }
+
+    /** FocusFill crop, as JPEG when the upload is a PNG (see $png_as_jpg). */
+    private function webVariant(Image $img, int $w, int $h)
+    {
+        $variant = $img->FocusFill($w, $h);
+        if ($variant && static::config()->get('png_as_jpg') && strtolower((string) $variant->getExtension()) === 'png') {
+            try {
+                $variant = $variant->Convert('jpg') ?: $variant;
+            } catch (\Throwable $e) {
+                // no converter available: keep the PNG
+            }
+        }
+        return $variant;
     }
 
     private function resolveDesktopDimensions(): array
